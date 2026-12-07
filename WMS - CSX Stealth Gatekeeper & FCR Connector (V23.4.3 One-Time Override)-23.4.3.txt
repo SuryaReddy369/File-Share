@@ -1,0 +1,1008 @@
+// ==UserScript==
+// @name         WMS - CSX Stealth Gatekeeper & FCR Connector (V23.4.3 One-Time Override)
+// @namespace    http://tampermonkey.net/
+// @version      23.4.3
+// @description  CSX protection, QIFCR classification, Reset authorization, WMS user capture, audit table viewer, and German Excel CSV export.
+// @match        https://taskui-web.eu.aftx.amazonoperations.app/*
+// @match        https://data.pendo.aft.amazon.dev/data/rec/*
+// @connect      qifcr.eu.aftx.amazonoperations.app
+// @updateURL    https://github.com/RBCeva/TM/raw/refs/heads/main/CSX.user.js
+// @downloadURL  https://github.com/RBCeva/TM/raw/refs/heads/main/CSX.user.js
+// @grant        GM_xmlhttpRequest
+// @run-at       document-end
+// ==/UserScript==
+
+(() => {
+  "use strict";
+  const C = Object.freeze({
+    CSX: /^csX/i,
+    WS: /^ws/i,
+    CAGE: /^tsCAGE/i,
+    CSX_KEY: "wms_scanned_csx_permanent_v15",
+    CAGE_KEY: "wms_cage_states_v1",
+    AUDIT_KEY: "wms_reset_audit_log_v1",
+    USER_KEY: "wms_last_detected_user_v1",
+    TIMEOUT: 60,
+    CLEAR_PASSWORD: "DDD",
+    QIFCR: "https://qifcr.eu.aftx.amazonoperations.app",
+    ENDPOINTS: ["product", "inventory", "physical-inventory", "container"],
+    MAX_DIM: 120,
+    MAX_WEIGHT: 23,
+    RESET: /^(?:\[\s*r\s*\]\s*reset|reset(?:\s*\[\s*r\s*\])?)$/i,
+    AUTH: Object.freeze({
+      "IB-rcv-Sl01": ["Shift Lead", "SL01"],
+      "IB-rcv-Sl02": ["Shift Lead", "SL02"],
+      "IB-rcv-Sl03": ["Shift Lead", "SL03"],
+      "IB-rcv-Sl04": ["Shift Lead", "SL04"],
+      "IB-rcv-Sl05": ["Shift Lead", "SL05"],
+      "IB-rcv-Sl06": ["Shift Lead", "SL06"],
+      "IB-rcv-Sl07": ["Shift Lead", "SL07"],
+      "IB-rcv-Sl08": ["Shift Lead", "SL08"],
+      "IB-rcv-Sl09": ["Shift Lead", "SL09"],
+      "IB-rcv-Sl10": ["Shift Lead", "SL10"],
+      "IB-rcv-Tl01": ["Team Lead", "TL01"],
+      "IB-rcv-Tl02": ["Team Lead", "TL02"],
+      "IB-rcv-Tl03": ["Team Lead", "TL03"],
+      "IB-rcv-Tl04": ["Team Lead", "TL04"],
+      "IB-rcv-Tl05": ["Team Lead", "TL05"],
+      "IB-rcv-Tl06": ["Team Lead", "TL06"],
+      "IB-rcv-Tl07": ["Team Lead", "TL07"],
+      "IB-rcv-Tl08": ["Team Lead", "TL08"],
+      "IB-rcv-Tl09": ["Team Lead", "TL09"],
+      "IB-rcv-Tl10": ["Team Lead", "TL10"],
+      "IB-rcv-In01": ["Instructor", "IN01"],
+      "IB-rcv-In02": ["Instructor", "IN02"],
+      "IB-rcv-In03": ["Instructor", "IN03"],
+      "IB-rcv-In04": ["Instructor", "IN04"],
+      "IB-rcv-In05": ["Instructor", "IN05"],
+      "IB-rcv-In06": ["Instructor", "IN06"],
+      "IB-rcv-In07": ["Instructor", "IN07"],
+      "IB-rcv-In08": ["Instructor", "IN08"],
+      "IB-rcv-In09": ["Instructor", "IN09"],
+      "IB-rcv-In10": ["Instructor", "IN10"],
+      "IB-rcv-Ps01": ["Problem Solver", "PS01"],
+      "IB-rcv-Ps02": ["Problem Solver", "PS02"],
+      "IB-rcv-Ps03": ["Problem Solver", "PS03"],
+      "IB-rcv-Ps04": ["Problem Solver", "PS04"],
+      "IB-rcv-Ps05": ["Problem Solver", "PS05"],
+      "IB-rcv-Ps06": ["Problem Solver", "PS06"],
+      "IB-rcv-Ps07": ["Problem Solver", "PS07"],
+      "IB-rcv-Ps08": ["Problem Solver", "PS08"],
+      "IB-rcv-Ps09": ["Problem Solver", "PS09"],
+      "IB-rcv-Ps10": ["Problem Solver", "PS10"],
+    }),
+  });
+  const txt = (e) =>
+    (e?.innerText || e?.textContent || "").replace(/\s+/g, " ").trim();
+  const visible = (e) =>
+    e instanceof Element &&
+    e.getClientRects().length &&
+    getComputedStyle(e).display !== "none" &&
+    getComputedStyle(e).visibility !== "hidden";
+
+  class FCR {
+    constructor(wh) {
+      this.wh = wh;
+      this.cache = new Map();
+    }
+    post(ep, q) {
+      return new Promise((ok, no) =>
+        GM_xmlhttpRequest({
+          method: "POST",
+          url: `${C.QIFCR}/${this.wh}/results/${ep}`,
+          data: "s=" + encodeURIComponent(q),
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          timeout: 10000,
+          onload: (r) => (r.status === 200 ? ok(r.responseText) : no()),
+          onerror: no,
+          ontimeout: no,
+        }),
+      );
+    }
+    async get(q) {
+      if (this.cache.has(q)) return this.cache.get(q);
+      for (const ep of C.ENDPOINTS) {
+        try {
+          const h = await this.post(ep, q);
+          if (/a-keyvalue/i.test(h)) {
+            this.cache.set(q, h);
+            return h;
+          }
+        } catch {}
+      }
+      throw Error("NOT_FOUND");
+    }
+    length(v, u = "cm") {
+      u = u.toLowerCase();
+      return /^mm/.test(u)
+        ? v / 10
+        : /^(m|meter|metre)/.test(u)
+          ? v * 100
+          : /^(in|inch)/.test(u)
+            ? v * 2.54
+            : /^(ft|foot|feet)/.test(u)
+              ? v * 30.48
+              : v;
+    }
+    weight(v, u = "kg") {
+      u = u.toLowerCase();
+      return /^(g|gram)/.test(u)
+        ? v / 1000
+        : /^(lb|pound)/.test(u)
+          ? v * 0.45359237
+          : /^(oz|ounce)/.test(u)
+            ? v * 0.0283495231
+            : v;
+    }
+    parse(h) {
+      const d = new DOMParser().parseFromString(h, "text/html");
+      let dim = null,
+        weight = null;
+      for (const th of d.querySelectorAll("table th")) {
+        const k = txt(th).toLowerCase(),
+          v = txt(th.nextElementSibling);
+        if (["dimensions", "dimension", "item dimensions"].includes(k)) {
+          const m = v.match(
+            /(\d+(?:[.,]\d+)?)\s*[xX*×]\s*(\d+(?:[.,]\d+)?)\s*[xX*×]\s*(\d+(?:[.,]\d+)?)\s*([a-z]+)?/i,
+          );
+          if (m)
+            dim = this.length(
+              Math.max(...m.slice(1, 4).map((x) => +x.replace(",", "."))),
+              m[4],
+            );
+        }
+        if (["weight", "package weight", "item weight"].includes(k)) {
+          const m = v.match(/(\d+(?:[.,]\d+)?)\s*([a-z]+)?/i);
+          if (m) weight = this.weight(+m[1].replace(",", "."), m[2]);
+        }
+      }
+      return { dim, weight };
+    }
+    async validate(id) {
+      const x = this.parse(await this.get(id));
+      if (x.dim === null && x.weight === null) throw Error("NO_DATA");
+      return {
+        maxDim: x.dim,
+        maxWeight: x.weight,
+        isOversize:
+          (x.dim !== null && x.dim > C.MAX_DIM) ||
+          (x.weight !== null && x.weight >= C.MAX_WEIGHT),
+      };
+    }
+  }
+
+  class Gatekeeper {
+    constructor() {
+      this.wh =
+        location.pathname
+          .match(/\/([A-Z0-9]{4})(?:\/|$)/i)?.[1]
+          ?.toUpperCase() || "XFR9";
+      this.fcr = new FCR(this.wh);
+      this.csx = this.loadSet(C.CSX_KEY);
+      this.cages = this.loadMap(C.CAGE_KEY);
+      this.audit = this.loadArray(C.AUDIT_KEY);
+      this.user = localStorage.getItem(C.USER_KEY) || "UNKNOWN";
+      this.activeCage = null;
+      this.currentCSX = "";
+      this.fnsku = null;
+      this.metrics = null;
+      this.status = "NONE";
+      this.manualOverrideFnsku = null;
+      this.buffer = "";
+      this.lastKey = -Infinity;
+      this.promptOpen = false;
+      this.bypass = false;
+      this.req = 0;
+      this.ui();
+      this.bind();
+      this.observeUser();
+      this.observeFnsku();
+      this.autoDecant();
+    }
+    loadArray(k) {
+      try {
+        const x = JSON.parse(localStorage.getItem(k) || "[]");
+        return Array.isArray(x) ? x : [];
+      } catch {
+        return [];
+      }
+    }
+    loadSet(k) {
+      return new Set(this.loadArray(k));
+    }
+    loadMap(k) {
+      return new Map(this.loadArray(k));
+    }
+    save() {
+      localStorage.setItem(C.CSX_KEY, JSON.stringify([...this.csx]));
+      localStorage.setItem(C.CAGE_KEY, JSON.stringify([...this.cages]));
+    }
+    ui() {
+      document.getElementById("csx-status-root")?.remove();
+      const h = document.createElement("div");
+      h.id = "csx-status-root";
+      document.body.appendChild(h);
+      this.s = h.attachShadow({ mode: "closed" });
+      this.s.innerHTML = `<style>.p{position:fixed;right:16px;bottom:16px;z-index:2147483647;background:#111827;color:white;padding:8px 12px;border-radius:20px;display:flex;gap:7px;align-items:center;font:600 12px system-ui;box-shadow:0 4px 16px #0008}.d{width:9px;height:9px;border-radius:50%;background:#22c55e}button{border:0;border-radius:9px;padding:4px 9px;color:white;font-weight:700;cursor:pointer}.x{background:#374151;color:#93c5fd}.c{background:#4b5563}.a{background:#1d4ed8}.o{background:#4b5563;color:#d1d5db}.o.enabled{background:#d97706;color:white}</style><div class=p><i class=d></i><b>GATEKEEPER</b><button class=x></button><button class=c></button><button class=a></button><button class=o type="button">Override</button></div>`;
+      this.x = this.s.querySelector(".x");
+      this.c = this.s.querySelector(".c");
+      this.a = this.s.querySelector(".a");
+      this.o = this.s.querySelector(".o");
+      this.x.onclick = () => this.clear("csx");
+      this.c.onclick = () => this.clear("cage");
+      this.a.onclick = () => this.requestAuditAccess();
+      this.o.onclick = () => this.requestManualOverride();
+      this.update();
+    }
+    update() {
+      this.x.textContent = `${this.csx.size} CSX`;
+      const st = this.activeCage
+        ? this.cages.get(this.activeCage) || "EMPTY"
+        : "None";
+      this.c.textContent = `Cage: ${st}`;
+      this.c.style.background =
+        st === "OVERSIZE" ? "#dc2626" : st === "NORMAL" ? "#16a34a" : "#4b5563";
+      this.a.textContent = `Audit: ${this.audit.length}`;
+      this.a.title = `WMS User: ${this.user}`;
+
+      const overrideConsumed = this.manualOverrideFnsku === this.fnsku;
+      const overrideAvailable = Boolean(this.fnsku) && !overrideConsumed;
+      this.o.disabled = !overrideAvailable;
+      this.o.classList.toggle("enabled", overrideAvailable);
+      this.o.textContent = "Override";
+      this.o.title = overrideConsumed
+        ? `Manual Override already used for ${this.fnsku}; available again on next item`
+        : overrideAvailable
+          ? `Authorize one-time manual bypass for ${this.fnsku}`
+          : "No current FNSKU/ASIN available";
+    }
+    clear(t) {
+      const p = prompt(
+        `Enter password to clear ${t === "csx" ? "CSX history" : "Cage states"}:`,
+      );
+      if (p === null) return;
+      if (p !== C.CLEAR_PASSWORD) return alert("Incorrect Password.");
+      if (t === "csx") {
+        this.csx.clear();
+        localStorage.removeItem(C.CSX_KEY);
+      } else {
+        this.cages.clear();
+        this.activeCage = null;
+        localStorage.removeItem(C.CAGE_KEY);
+      }
+      this.update();
+    }
+    bind() {
+      window.addEventListener("keydown", (e) => this.key(e), true);
+      window.addEventListener("click", (e) => this.click(e), true);
+    }
+    pre() {
+      return /carton\s*[-‐-–]?\s*item\s+preditor/i.test(
+        document.body?.innerText || "",
+      );
+    }
+    resetAction(
+      path = [
+        ...document.querySelectorAll(
+          'button,a,[role="button"],[role="menuitem"],span,div',
+        ),
+      ],
+    ) {
+      for (const n of path) {
+        if (!(n instanceof Element)) continue;
+        if (visible(n) && C.RESET.test(txt(n)))
+          return {
+            name: "Reset [R]",
+            target:
+              n.closest('button,a,[role="button"],[role="menuitem"]') || n,
+          };
+      }
+      return null;
+    }
+    resetOpen() {
+      return !!this.resetAction();
+    }
+    authorize(action, auditAction = "RESET", logSuccess = true) {
+      this.promptOpen = true;
+      this.buffer = "";
+      let p = null;
+      try {
+        p = prompt(`Enter password to continue with ${action.name}:`);
+      } finally {
+        this.promptOpen = false;
+        this.buffer = "";
+        this.lastKey = performance.now();
+      }
+      if (p === null) {
+        this.log(null, "CANCELLED", "Password entry cancelled", auditAction);
+        return null;
+      }
+      const a = C.AUTH[p];
+      p = null;
+      if (!a) {
+        this.log(
+          null,
+          "DENIED",
+          "Invalid authorization credential",
+          auditAction,
+        );
+        this.warn(`ACCESS DENIED: Incorrect password for ${action.name}.`);
+        return null;
+      }
+      const auth = { role: a[0], id: a[1] };
+      if (logSuccess) this.log(auth, "AUTHORIZED", "", auditAction);
+      return auth;
+    }
+    requestManualOverride() {
+      if (!this.fnsku) {
+        this.warn("Manual Override requires a current FNSKU/ASIN.");
+        return;
+      }
+
+      if (this.manualOverrideFnsku === this.fnsku) {
+        this.warn("Manual Override was already used for this item.");
+        return;
+      }
+
+      const itemAtStart = this.fnsku;
+      this.promptOpen = true;
+      this.buffer = "";
+      let password = null;
+
+      try {
+        password = prompt(
+          `Enter Shift Lead or Team Lead password to override ${itemAtStart}:`,
+        );
+      } finally {
+        this.promptOpen = false;
+        this.buffer = "";
+        this.lastKey = performance.now();
+      }
+
+      if (password === null) {
+        this.log(
+          null,
+          "CANCELLED",
+          "Manual Override password entry cancelled",
+          "MANUAL OVERRIDE",
+        );
+        return;
+      }
+
+      const rawAuth = C.AUTH[password] || null;
+      password = null;
+
+      // Manual Override is restricted to Shift Lead and Team Lead credentials.
+      if (!rawAuth || !["Shift Lead", "Team Lead"].includes(rawAuth[0])) {
+        this.log(
+          null,
+          "DENIED",
+          "Manual Override requires Shift Lead or Team Lead authorization",
+          "MANUAL OVERRIDE",
+        );
+        this.warn(
+          "ACCESS DENIED: Manual Override requires SL or TL authorization.",
+        );
+        return;
+      }
+
+      if (this.fnsku !== itemAtStart) {
+        const changedAuth = { role: rawAuth[0], id: rawAuth[1] };
+        this.log(
+          changedAuth,
+          "DENIED",
+          "Item changed before Manual Override was applied",
+          "MANUAL OVERRIDE",
+        );
+        this.warn("Manual Override cancelled because the item changed.");
+        return;
+      }
+
+      const auth = { role: rawAuth[0], id: rawAuth[1] };
+      const previousStatus = this.status;
+      const previousClassification = this.metrics
+        ? this.metrics.isOversize
+          ? "OVERSIZE"
+          : "STANDARD"
+        : "UNAVAILABLE";
+
+      // Mark this ASIN/FNSKU as manually released. No manual STANDARD/OVERSIZE
+      // selection is required; the next destination cage scan is allowed once.
+      this.manualOverrideFnsku = itemAtStart;
+      this.update();
+
+      this.log(
+        auth,
+        "AUTHORIZED",
+        `One-time item override; QIFCR state: ${previousStatus}; QIFCR classification: ${previousClassification}`,
+        "MANUAL OVERRIDE",
+      );
+
+      this.showNotice(
+        `Manual Override authorized for ${itemAtStart} by ${auth.id}. Continue this item only.`,
+        true,
+      );
+    }
+
+    showNotice(message, success = false) {
+      let banner = document.getElementById("csx-manual-notice");
+      if (!banner) {
+        banner = document.createElement("div");
+        banner.id = "csx-manual-notice";
+        banner.style.cssText =
+          "position:fixed;top:0;left:0;right:0;z-index:2147483647;color:white;text-align:center;padding:18px;font:800 20px system-ui";
+        document.body.appendChild(banner);
+      }
+      banner.style.background = success ? "#166534" : "#991b1b";
+      banner.textContent = message;
+      clearTimeout(this.noticeTimer);
+      this.noticeTimer = setTimeout(() => banner.remove(), 3500);
+    }
+
+    click(e) {
+      if (!this.pre() || this.bypass) return;
+      const a = this.resetAction(e.composedPath());
+      if (!a) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      this.buffer = "";
+      if (this.authorize(a)) {
+        this.bypass = true;
+        try {
+          a.target.click();
+        } finally {
+          this.bypass = false;
+        }
+      }
+    }
+    observeUser() {
+      const GENERIC_LABELS = new Set([
+        "main",
+        "scan",
+        "reset",
+        "problem",
+        "decant",
+        "change work profile",
+        "close",
+        "cancel",
+        "continue",
+      ]);
+
+      const isValidUserId = (value) => {
+        const normalized = String(value || "").trim();
+        return (
+          /^[a-z][a-z0-9._-]{2,30}$/i.test(normalized) &&
+          !GENERIC_LABELS.has(normalized.toLowerCase())
+        );
+      };
+
+      const directLeafTexts = (root) =>
+        [...root.querySelectorAll("span,div,p,li,a,button")]
+          .filter(
+            (element) => element.children.length === 0 && visible(element),
+          )
+          .map((element) => txt(element))
+          .filter(isValidUserId);
+
+      const findMainPanel = (changeWorkProfileElement) => {
+        let current = changeWorkProfileElement.parentElement;
+
+        while (current && current !== document.body) {
+          const text = txt(current);
+          const hasChangeWorkProfile = /change work profile/i.test(text);
+          const hasMainHeading = /(^|\s)main(?:\s*\[\s*m\s*\])?(\s|$)/i.test(
+            text,
+          );
+
+          if (hasChangeWorkProfile && hasMainHeading) {
+            return current;
+          }
+
+          current = current.parentElement;
+        }
+
+        return changeWorkProfileElement.parentElement || document.body;
+      };
+
+      const detect = () => {
+        const changeWorkProfileElement = [
+          ...document.querySelectorAll("span,div,p,li,a,button"),
+        ].find(
+          (element) =>
+            visible(element) &&
+            /^\s*(?:\[\s*p\s*\]\s*)?change work profile\s*$/i.test(
+              txt(element),
+            ),
+        );
+
+        if (!changeWorkProfileElement) return;
+
+        const mainPanel = findMainPanel(changeWorkProfileElement);
+        const changeRow =
+          changeWorkProfileElement.closest(
+            'li,a,button,[role="menuitem"],[role="button"],div',
+          ) || changeWorkProfileElement;
+
+        // The WMS user row is visually positioned immediately above
+        // the Change Work Profile row in Main [M]. Search nearby siblings first.
+        const nearbyRoots = [];
+        let sibling = changeRow.previousElementSibling;
+
+        for (let index = 0; sibling && index < 3; index += 1) {
+          nearbyRoots.push(sibling);
+          sibling = sibling.previousElementSibling;
+        }
+
+        let detectedUser = null;
+
+        for (const root of nearbyRoots) {
+          const values = directLeafTexts(root);
+          detectedUser = values.find(isValidUserId) || null;
+          if (detectedUser) break;
+        }
+
+        // Fallback: examine only the Main panel and reject all known UI labels.
+        if (!detectedUser) {
+          const candidates = directLeafTexts(mainPanel).filter(
+            (value) =>
+              value.toLowerCase() !== "change work profile" &&
+              !/^main(?:\s*\[\s*m\s*\])?$/i.test(value),
+          );
+
+          detectedUser = candidates.find(isValidUserId) || null;
+        }
+
+        if (!detectedUser || detectedUser === this.user) return;
+
+        const previousUser = this.user;
+        this.user = detectedUser;
+        localStorage.setItem(C.USER_KEY, detectedUser);
+
+        // Repair only placeholder or known incorrect historical values.
+        let repaired = 0;
+        this.audit.forEach((row) => {
+          const oldValue = String(row.wmsUser || "").trim();
+          if (
+            !oldValue ||
+            /^(unknown|scan)$/i.test(oldValue) ||
+            oldValue === previousUser
+          ) {
+            row.wmsUser = detectedUser;
+            repaired += 1;
+          }
+        });
+
+        if (repaired > 0) {
+          localStorage.setItem(C.AUDIT_KEY, JSON.stringify(this.audit));
+        }
+
+        this.update();
+      };
+
+      setInterval(detect, 800);
+      new MutationObserver(detect).observe(document.body, {
+        subtree: true,
+        childList: true,
+      });
+      detect();
+    }
+
+    log(auth, result, reason, action = "RESET") {
+      const n = new Date(),
+        date = new Intl.DateTimeFormat("de-DE", {
+          day: "2-digit",
+          month: "2-digit",
+          year: "numeric",
+        }).format(n),
+        time = new Intl.DateTimeFormat("de-DE", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: false,
+        }).format(n);
+      this.audit.push({
+        date,
+        time,
+        wmsUser: this.user || "UNKNOWN",
+        role: auth?.role || "UNKNOWN",
+        authorizationId: auth?.id || "UNKNOWN",
+        action,
+        result,
+        fnsku: this.fnsku || "",
+        cage: this.activeCage || "",
+        csx: this.currentCSX || "",
+        reason,
+      });
+      if (this.audit.length > 5000)
+        this.audit.splice(0, this.audit.length - 5000);
+      localStorage.setItem(C.AUDIT_KEY, JSON.stringify(this.audit));
+      this.update();
+    }
+    requestAuditAccess() {
+      const password = prompt("Enter password to access Audit Log:");
+      if (password === null) return;
+      if (password !== C.CLEAR_PASSWORD) {
+        alert("Incorrect Password.");
+        return;
+      }
+      this.openAudit();
+    }
+
+    openAudit() {
+      document.getElementById("gk-audit-modal")?.remove();
+
+      const overlay = document.createElement("div");
+      overlay.id = "gk-audit-modal";
+      overlay.style.cssText =
+        "position:fixed;inset:0;z-index:2147483647;background:#000a;padding:20px;box-sizing:border-box;font-family:system-ui";
+
+      overlay.innerHTML = `
+        <div style="background:white;color:#111;max-width:1400px;margin:auto;border-radius:12px;padding:18px;max-height:90vh;overflow:auto">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+            <h2 style="margin:0">Audit Log</h2>
+            <div>
+              <button id="gkexport">Export CSV</button>
+              <button id="gkclearlog" style="background:#b91c1c;color:white">Reset Log</button>
+              <button id="gkclose">Close</button>
+            </div>
+          </div>
+          <p>Detected WMS User: <b>${this.esc(this.user)}</b> | Records: <span id="gk-record-count">${this.audit.length}</span></p>
+          <div style="display:flex;gap:8px;align-items:center;margin:10px 0 14px 0;flex-wrap:wrap">
+            <label for="gksearch" style="font-weight:700">Search</label>
+            <input id="gksearch" type="search" placeholder="Search user, role, auth ID, CSX, FNSKU, cage, result..." style="min-width:360px;max-width:650px;flex:1;padding:7px 10px;border:1px solid #9ca3af;border-radius:6px" />
+            <button id="gkclearsearch">Clear Search</button>
+            <span id="gk-filter-count" style="font-weight:700"></span>
+          </div>
+          <table style="border-collapse:collapse;width:100%;font-size:12px">
+            <thead>
+              <tr>${[
+                "S.No",
+                "Date",
+                "Time",
+                "WMS User ID",
+                "Role",
+                "Authorization ID",
+                "Action",
+                "Result",
+                "CSX",
+                "FNSKU",
+                "Cage",
+                "Reason",
+              ]
+                .map(
+                  (header) =>
+                    `<th style="background:#1f2937;color:white;padding:7px;border:1px solid #ccc;position:sticky;top:0;white-space:nowrap">${header}</th>`,
+                )
+                .join("")}</tr>
+            </thead>
+            <tbody id="gk-audit-body"></tbody>
+          </table>
+        </div>`;
+
+      document.body.appendChild(overlay);
+
+      const body = overlay.querySelector("#gk-audit-body");
+      const search = overlay.querySelector("#gksearch");
+      const filteredCount = overlay.querySelector("#gk-filter-count");
+      const fields = [
+        "date",
+        "time",
+        "wmsUser",
+        "role",
+        "authorizationId",
+        "action",
+        "result",
+        "csx",
+        "fnsku",
+        "cage",
+        "reason",
+      ];
+
+      const renderRows = () => {
+        const query = search.value.trim().toLowerCase();
+        const source = this.audit.slice().reverse();
+        const filtered = query
+          ? source.filter((row) =>
+              fields.some((field) =>
+                String(row[field] ?? "")
+                  .toLowerCase()
+                  .includes(query),
+              ),
+            )
+          : source;
+
+        filteredCount.textContent = query
+          ? `Showing ${filtered.length} of ${this.audit.length}`
+          : `Showing ${filtered.length}`;
+
+        if (!filtered.length) {
+          body.innerHTML =
+            '<tr><td colspan="12" style="padding:20px;text-align:center;border:1px solid #ccc">No matching records</td></tr>';
+          return;
+        }
+
+        body.innerHTML = filtered
+          .map(
+            (row, index) =>
+              `<tr><td>${index + 1}</td>${fields
+                .map((field) => `<td>${this.esc(row[field])}</td>`)
+                .join("")}</tr>`,
+          )
+          .join("");
+
+        body.querySelectorAll("td").forEach((cell) => {
+          cell.style.cssText =
+            "padding:6px;border:1px solid #ccc;white-space:nowrap";
+        });
+      };
+
+      search.addEventListener("input", renderRows);
+      overlay.querySelector("#gkclearsearch").onclick = () => {
+        search.value = "";
+        renderRows();
+        search.focus();
+      };
+      overlay.querySelector("#gkclose").onclick = () => overlay.remove();
+      overlay.querySelector("#gkexport").onclick = () => this.exportCsv();
+      overlay.querySelector("#gkclearlog").onclick = () =>
+        this.clearAuditLog(overlay);
+
+      renderRows();
+      requestAnimationFrame(() => search.focus());
+    }
+
+    clearAuditLog(modal) {
+      const confirmation = confirm(
+        "Clear the complete Audit Log? This permanently removes the locally stored audit records.",
+      );
+      if (!confirmation) return;
+
+      this.audit = [];
+      localStorage.removeItem(C.AUDIT_KEY);
+      this.update();
+      modal?.remove();
+      this.openAudit();
+    }
+
+    esc(v) {
+      return String(v ?? "").replace(
+        /[&<>"']/g,
+        (m) =>
+          ({
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;",
+          })[m],
+      );
+    }
+    exportCsv() {
+      const cols = [
+        ["date", "Date"],
+        ["time", "Time"],
+        ["wmsUser", "WMS User ID"],
+        ["role", "Role"],
+        ["authorizationId", "Authorization ID"],
+        ["action", "Action"],
+        ["result", "Result"],
+        ["csx", "CSX"],
+        ["fnsku", "FNSKU"],
+        ["cage", "Cage"],
+        ["reason", "Reason"],
+      ];
+      const quote = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+      const rows = this.audit.map((row, index) =>
+        [String(index + 1), ...cols.map(([key]) => quote(row[key]))].join(";"),
+      );
+      const csv =
+        "\uFEFFsep=;\r\n" +
+        ["S.No", ...cols.map(([, title]) => title)].join(";") +
+        "\r\n" +
+        rows.join("\r\n");
+      const url = URL.createObjectURL(
+        new Blob([csv], { type: "text/csv;charset=utf-8" }),
+      );
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `WMS_Reset_Audit_${this.wh}_${new Date().toISOString().slice(0, 10)}.csv`;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    observeFnsku() {
+      const run = async () => {
+        const d = this.findFnsku();
+        if (!d) {
+          this.fnsku = null;
+          this.metrics = null;
+          this.status = "NONE";
+          this.manualOverrideFnsku = null;
+          this.update();
+          document.getElementById("inline-item-badge")?.remove();
+          return;
+        }
+        if (d.id === this.fnsku && document.getElementById("inline-item-badge"))
+          return;
+        if (d.id !== this.fnsku) this.manualOverrideFnsku = null;
+        this.fnsku = d.id;
+        this.status = "PENDING";
+        this.update();
+        this.metrics = null;
+        const r = ++this.req;
+        this.badge(d.el, "CHECKING QIFCR...", "#4b5563");
+        try {
+          const m = await this.fcr.validate(d.id);
+          if (r !== this.req) return;
+          this.metrics = m;
+          this.status = "READY";
+          this.update();
+          this.badge(
+            d.el,
+            `${m.isOversize ? "OVERSIZE" : "STANDARD"} (${m.maxDim?.toFixed(1) ?? "N/A"}cm / ${m.maxWeight?.toFixed(1) ?? "N/A"}kg)`,
+            m.isOversize ? "#dc2626" : "#16a34a",
+          );
+        } catch {
+          if (r !== this.req) return;
+          this.status = "FAILED";
+          this.update();
+          this.badge(d.el, "QIFCR DATA UNAVAILABLE - USE OVERRIDE", "#b45309");
+        }
+      };
+      setInterval(run, 500);
+      new MutationObserver(run).observe(document.body, {
+        subtree: true,
+        childList: true,
+      });
+      run();
+    }
+    findFnsku() {
+      const re = /(?:FnSKU|ASIN)\s*:\s*([A-Z0-9]+)/i;
+      for (const e of document.querySelectorAll("span,p,div,b,strong")) {
+        if (e.id === "inline-item-badge" || e.children.length > 1) continue;
+        const m = txt(e).match(re);
+        if (m) return { id: m[1].toUpperCase(), el: e };
+      }
+      return null;
+    }
+    badge(el, t, c) {
+      document.getElementById("inline-item-badge")?.remove();
+      const b = document.createElement("span");
+      b.id = "inline-item-badge";
+      b.style.cssText = `display:inline-block;margin-left:10px;padding:4px 10px;background:${c};color:white;font-weight:800;border-radius:6px`;
+      b.textContent = `[ ${t} ]`;
+      el.appendChild(b);
+    }
+    autoDecant() {
+      let last = 0;
+      const run = () => {
+        if (Date.now() - last < 1000) return;
+        for (const e of document.querySelectorAll(
+          'button,a,[role="button"],span',
+        ))
+          if (txt(e).toLowerCase() === "decant" && visible(e)) {
+            last = Date.now();
+            (e.closest('button,a,[role="button"]') || e).click();
+            break;
+          }
+      };
+      setInterval(run, 500);
+      new MutationObserver(run).observe(document.body, {
+        subtree: true,
+        childList: true,
+      });
+    }
+    key(e) {
+      if (this.promptOpen) return;
+      if (e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+      const n = performance.now(),
+        g = n - this.lastKey;
+      this.lastKey = n;
+      if (g > C.TIMEOUT) this.buffer = "";
+      const k = e.key.toLowerCase(),
+        scan = this.buffer.length > 0;
+      if (this.pre() && k === "r" && this.resetOpen() && !scan) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat) {
+          const a = this.resetAction();
+          if (a && this.authorize(a)) {
+            this.bypass = true;
+            try {
+              a.target.click();
+            } finally {
+              this.bypass = false;
+            }
+          }
+        }
+        return;
+      }
+      if (e.key === "Enter") {
+        const b = this.buffer.trim();
+        this.buffer = "";
+        if (b) this.barcode(e, b);
+        return;
+      }
+      if (e.key.length === 1) {
+        if ((k === "p" || k === "m") && (g < 35 || scan))
+          e.stopImmediatePropagation();
+        this.buffer += e.key;
+      } else if (["Escape", "Backspace", "Tab"].includes(e.key))
+        this.buffer = "";
+    }
+    barcode(e, b) {
+      const t = (document.body?.innerText || "").toLowerCase();
+      if (t.includes("location qr code") && !C.WS.test(b))
+        return this.block(e, `REJECTED: Location requires ws barcode (${b}).`);
+      if (t.includes("scan destination container to move items")) {
+        if (!C.CAGE.test(b))
+          return this.block(
+            e,
+            `REJECTED: Destination requires tsCAGE barcode (${b}).`,
+          );
+        const manualRelease = this.manualOverrideFnsku === this.fnsku;
+
+        if (manualRelease) {
+          // One-time override: allow this item's destination scan without applying
+          // a manual STANDARD/OVERSIZE classification or changing cage type.
+          this.activeCage = b;
+          this.manualOverrideFnsku = null;
+          this.log(
+            null,
+            "CONSUMED",
+            `One-time Manual Override consumed at destination cage ${b}`,
+            "MANUAL OVERRIDE",
+          );
+          this.update();
+        } else {
+          if (this.status !== "READY" || !this.metrics)
+            return this.block(e, "BLOCKED: QIFCR classification unavailable.");
+          const need = this.metrics.isOversize ? "OVERSIZE" : "NORMAL",
+            old = this.cages.get(b);
+          if (old && old !== need)
+            return this.block(
+              e,
+              `CAGE REJECTED: ${need} item cannot enter ${old} cage.`,
+            );
+          if (!old) this.cages.set(b, need);
+          this.activeCage = b;
+          this.save();
+          this.update();
+        }
+      }
+      if (C.CSX.test(b)) {
+        this.currentCSX = b;
+        for (const x of this.loadSet(C.CSX_KEY)) this.csx.add(x);
+        if (this.csx.has(b))
+          return this.block(e, `DUPLICATE CSX BLOCKED: ${b}`);
+        this.csx.add(b);
+        this.save();
+        this.update();
+      }
+    }
+    block(e, m) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.target && "value" in e.target) {
+        e.target.value = "";
+        e.target.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      this.warn(m);
+    }
+    warn(m) {
+      console.warn("[Gatekeeper]", m);
+      let b = document.getElementById("csx-stealth-banner");
+      if (!b) {
+        b = document.createElement("div");
+        b.id = "csx-stealth-banner";
+        b.style.cssText =
+          "position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#991b1b;color:white;text-align:center;padding:20px;font:900 22px system-ui";
+        document.body.appendChild(b);
+      }
+      b.textContent = m;
+      clearTimeout(this.bt);
+      this.bt = setTimeout(() => b.remove(), 3500);
+    }
+  }
+  new Gatekeeper();
+})();
